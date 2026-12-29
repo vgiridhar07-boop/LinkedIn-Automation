@@ -1,0 +1,19 @@
+{
+  "name": "linkedin-email-ai-automation",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "HITL-gated LinkedIn & Email AI Outreach Automation (n8n workflow, state machine, 4-iteration QA, 5 safety gates, and Playwright smoke tests)",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:browser": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.52.0",
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.1.0"
+  }
+}

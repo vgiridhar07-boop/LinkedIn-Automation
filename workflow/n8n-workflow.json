@@ -1,0 +1,1054 @@
+{
+  "name": "LinkedIn & Email AI Outreach Automation (HITL-Gated)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Setup Checklist (Required Before Activating)\n\n1. **Create & select Credentials in n8n UI (never use `$env` or paste tokens into fields):**\n   - Google Sheets OAuth2 (`googleSheetsOAuth2Api`) on all 6 Google Sheets nodes\n   - Gmail OAuth2 (`gmailOAuth2`) on both Gmail nodes (Draft & Send)\n   - Google Tasks OAuth2 (`googleTasksOAuth2Api`) on both Google Tasks nodes (HITL Notify & Kill Switch Alert)\n   - Header Auth (`httpHeaderAuth`) on Browser Use Enrichment & LinkedIn Send nodes\n   - Bearer Auth (`httpBearerAuth`) on Drafting LLM node\n2. **Replace placeholder values:**\n   - `REPLACE_WITH_OUTREACH_SHEET_ID` on all 6 Google Sheets nodes\n   - `https://REPLACE_WITH_BROWSER_USE_ENDPOINT` on Enrichment & LinkedIn Send nodes\n   - `https://REPLACE_WITH_LLM_ENDPOINT/v1/chat/completions` & `REPLACE_WITH_MODEL_ID` on Drafting LLM node\n3. **Google Sheet `Leads` tab headers (Row 1):**\n   `lead_id, name, company, role, linkedin_url, email, context_snippets, channel_preference, status, draft_subject, draft_body, linkedin_note, qa_score, safety_flags, last_contacted_at, qa_iterations, updated_at, approved_by, approved_at`\n4. **Two separate triggers (HITL safety):**\n   - `Daily Schedule Trigger` ONLY enriches, drafts, runs 4-iter QA, updates Sheet, creates Gmail Drafts, and creates a Google Task.\n   - `Manual Execute Approved Leads` ONLY runs when you explicitly trigger it after approving rows (`status=APPROVED`, `approved_by`, `approved_at`).",
+        "height": 340,
+        "width": 720,
+        "color": 4
+      },
+      "id": "sticky-setup-checklist",
+      "name": "Sticky Note: Setup & Safety",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [160, -140]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 24
+            }
+          ]
+        }
+      },
+      "id": "trigger-daily-schedule",
+      "name": "Daily Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [180, 320]
+    },
+    {
+      "parameters": {
+        "resource": "sheet",
+        "operation": "read",
+        "documentId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_OUTREACH_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Leads",
+          "mode": "name"
+        },
+        "options": {
+          "dataLocationOnSheet": {
+            "values": {
+              "rangeDefinition": "detectAutomatically"
+            }
+          }
+        }
+      },
+      "id": "ingestion-sheets-read",
+      "name": "Ingestion: Sheets Read",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [400, 320],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "batchSize": 10,
+        "options": {}
+      },
+      "id": "batch-split-10",
+      "name": "Batch of 10 Leads",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [1060, 320]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Pre-Check: filter active NEW/DRAFTING rows, apply 30-day dedup across full sheet, and validate URL/email formats.\nconst items = $input.all();\nconst allRows = $('Ingestion: Sheets Read').all().map((i) => i.json);\nconst now = Date.now();\nconst DEDUP_MS = 30 * 24 * 60 * 60 * 1000;\n\nconst normEmail = (e) => String(e || '').trim().toLowerCase();\nconst normLi = (u) => String(u || '').trim().toLowerCase().split('?')[0].replace(/\\/+$/, '');\nconst parseArr = (v) => {\n  if (Array.isArray(v)) return v;\n  if (typeof v === 'string' && v.trim()) {\n    try { const p = JSON.parse(v); return Array.isArray(p) ? p : [v.trim()]; } catch { return [v.trim()]; }\n  }\n  return [];\n};\n\n// Build 30-day contacted lookup from all rows in sheet\nconst recentEmails = new Set();\nconst recentLinkedIn = new Set();\nfor (const r of allRows) {\n  const ts = r.last_contacted_at ? Date.parse(r.last_contacted_at) : NaN;\n  if (!Number.isNaN(ts) && (now - ts) < DEDUP_MS) {\n    if (normEmail(r.email)) recentEmails.add(normEmail(r.email));\n    if (normLi(r.linkedin_url)) recentLinkedIn.add(normLi(r.linkedin_url));\n  }\n}\n\nconst emailRegex = /^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$/;\nconst liRegex = /^https?:\\/\\/(www\\.)?linkedin\\.com\\/in\\/[a-zA-Z0-9\\-_%]+\\/?(\\?.*)?$/;\n\nreturn items.map((item) => {\n  const d = item.json;\n  const currentStatus = String(d.status || 'NEW').trim().toUpperCase();\n  const pref = String(d.channel_preference || 'both').trim().toLowerCase();\n  const needsLinkedIn = pref === 'linkedin' || pref === 'both';\n  const needsEmail = pref === 'email' || pref === 'both';\n  const snippets = parseArr(d.context_snippets);\n  const flags = parseArr(d.safety_flags);\n\n  // Leave already processed/held rows untouched\n  if (currentStatus !== 'NEW' && currentStatus !== 'DRAFTING') {\n    return {\n      json: {\n        ...d,\n        channel_preference: pref,\n        context_snippets: snippets,\n        safety_flags: flags,\n        status: currentStatus,\n        should_log_update: false,\n        qa_iterations: Number(d.qa_iterations || 0),\n      },\n    };\n  }\n\n  const lastMs = d.last_contacted_at ? Date.parse(d.last_contacted_at) : NaN;\n  const selfRecent = !Number.isNaN(lastMs) && (now - lastMs) < DEDUP_MS;\n  const crossEmailRecent = Boolean(normEmail(d.email)) && recentEmails.has(normEmail(d.email)) && !selfRecent;\n  const crossLiRecent = Boolean(normLi(d.linkedin_url)) && recentLinkedIn.has(normLi(d.linkedin_url)) && !selfRecent;\n  const dedupLocked = selfRecent || crossEmailRecent || crossLiRecent;\n\n  if (dedupLocked) {\n    const flag = crossLiRecent ? 'DEDUP_LINKEDIN_LOCKED_30D' : (crossEmailRecent ? 'DEDUP_EMAIL_LOCKED_30D' : 'DEDUP_LOCKED_30D');\n    return {\n      json: {\n        ...d,\n        channel_preference: pref,\n        context_snippets: snippets,\n        safety_flags: Array.from(new Set([...flags, flag])),\n        status: 'SKIPPED',\n        should_log_update: true,\n        qa_iterations: Number(d.qa_iterations || 0),\n        updated_at: new Date(now).toISOString(),\n      },\n    };\n  }\n\n  if (needsLinkedIn && !liRegex.test(String(d.linkedin_url || '').trim())) {\n    return {\n      json: {\n        ...d,\n        channel_preference: pref,\n        context_snippets: snippets,\n        safety_flags: Array.from(new Set([...flags, 'INVALID_LINKEDIN_URL'])),\n        status: 'INVALID_URL',\n        should_log_update: true,\n        qa_iterations: Number(d.qa_iterations || 0),\n        updated_at: new Date(now).toISOString(),\n      },\n    };\n  }\n\n  if (needsEmail && !emailRegex.test(String(d.email || '').trim())) {\n    return {\n      json: {\n        ...d,\n        channel_preference: pref,\n        context_snippets: snippets,\n        safety_flags: Array.from(new Set([...flags, 'INVALID_EMAIL'])),\n        status: 'MANUAL_REVIEW',\n        should_log_update: true,\n        qa_iterations: Number(d.qa_iterations || 0),\n        updated_at: new Date(now).toISOString(),\n      },\n    };\n  }\n\n  return {\n    json: {\n      ...d,\n      channel_preference: pref,\n      context_snippets: snippets,\n      safety_flags: flags,\n      status: 'ENRICHING',\n      should_log_update: true,\n      qa_iterations: Number(d.qa_iterations || 0),\n      qa_failure_context: 'None (initial draft)',\n      previous_draft_json: 'N/A',\n      updated_at: new Date(now).toISOString(),\n    },\n  };\n});"
+      },
+      "id": "dedup-and-url-check",
+      "name": "Pre-Check: 30d Dedup & URL",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [620, 320]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-enriching",
+              "leftValue": "={{ $json.status }}",
+              "rightValue": "ENRICHING",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "eligible-for-enrichment",
+      "name": "Eligible for Enrichment?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [840, 320]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-should-log",
+              "leftValue": "={{ $json.should_log_update }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "should-log-skipped",
+      "name": "Needs Sheet Status Update?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1060, 580]
+    },
+    {
+      "parameters": {
+        "resource": "sheet",
+        "operation": "update",
+        "documentId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_OUTREACH_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Leads",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "lead_id": "={{ $json.lead_id }}",
+            "status": "={{ $json.status }}",
+            "safety_flags": "={{ JSON.stringify($json.safety_flags || []) }}",
+            "qa_iterations": "={{ $json.qa_iterations ?? 0 }}",
+            "updated_at": "={{ $json.updated_at || $now.toISO() }}"
+          },
+          "matchingColumns": [
+            "lead_id"
+          ],
+          "schema": []
+        },
+        "options": {}
+      },
+      "id": "persist-precheck-terminal",
+      "name": "Persist Pre-Check Skipped / Invalid",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [1280, 580],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "mode": "append",
+        "numberOfInputs": 3
+      },
+      "id": "batch-loop-merge",
+      "name": "Collect Batch Results",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [3540, 380]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://REPLACE_WITH_BROWSER_USE_ENDPOINT/enrich",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ ({ profileRef: 'browser-use://authenticated-chrome-profile', targetUrl: $json.linkedin_url, timeoutMs: 10000 }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "enrichment-browser-use",
+      "name": "Enrichment: Browser Use Live Session",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1280, 320],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Merge Browser Use enrichment output back onto the lead record and catch 404/kill-switch signals.\nconst items = $input.all();\nreturn items.map((item, idx) => {\n  const enriched = item.json || {};\n  const base = $('Batch of 10 Leads').all()[idx]?.json || enriched;\n  const killSignal = enriched.killSwitchSignal || null;\n  if (killSignal) {\n    throw new Error(`KILL_SWITCH_TRIGGERED:${killSignal}`);\n  }\n  if (enriched.urlValid === false || enriched.httpStatus === 404) {\n    return {\n      json: {\n        ...base,\n        status: 'INVALID_URL',\n        safety_flags: Array.from(new Set([...(base.safety_flags || []), 'INVALID_LINKEDIN_URL'])),\n        should_log_update: true,\n        updated_at: new Date().toISOString(),\n      },\n    };\n  }\n  const newSnippets = Array.isArray(enriched.contextSnippets) && enriched.contextSnippets.length > 0\n    ? enriched.contextSnippets\n    : (Array.isArray(base.context_snippets) ? base.context_snippets : []);\n  return {\n    json: {\n      ...base,\n      company: enriched.company || base.company,\n      role: enriched.role || base.role,\n      context_snippets: newSnippets,\n      status: 'DRAFTING',\n      updated_at: new Date().toISOString(),\n    },\n  };\n});"
+      },
+      "id": "merge-enrichment",
+      "name": "Merge Enrichment Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1500, 320]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-enrichment-valid",
+              "leftValue": "={{ $json.status }}",
+              "rightValue": "DRAFTING",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "enrichment-valid-check",
+      "name": "Enrichment Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1720, 320]
+    },
+    {
+      "parameters": {},
+      "id": "draft-input-anchor",
+      "name": "Draft Input Anchor",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [1940, 320]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://REPLACE_WITH_LLM_ENDPOINT/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ ({\n  model: 'REPLACE_WITH_MODEL_ID',\n  temperature: 0.3,\n  response_format: { type: 'json_object' },\n  messages: [\n    {\n      role: 'system',\n      content: 'You are an outbound communication specialist drafting concise, respectful, fact-grounded outreach for a human-in-the-loop review queue. Use ONLY facts in the provided lead profile and context_snippets. NEVER invent metrics, percentages, mutual connections, or prior conversations. Return ONLY valid JSON with keys: linkedin_note (<=300 chars), draft_subject (non-empty, no Re:/Fwd:), draft_body (<=120 words, single low-friction CTA + polite opt-out), grounded_claims (array).'\n    },\n    {\n      role: 'user',\n      content: `Lead ID: ${$json.lead_id}\\nName: ${$json.name}\\nRole: ${$json.role}\\nCompany: ${$json.company}\\nChannel Preference: ${$json.channel_preference}\\nVerified Context Snippets: ${JSON.stringify($json.context_snippets || [])}\\nAttempt: ${Number($json.qa_iterations || 0) + 1} of 3\\nPrevious QA Failure Reason(s): ${$json.qa_failure_context || 'None (initial draft)'}\\nPrevious Draft: ${$json.previous_draft_json || 'N/A'}`\n    }\n  ]\n}) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "drafting-llm",
+      "name": "Drafting: Personalization LLM",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2160, 320],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// 4-Iteration QA Evaluator matching prompts/qa-evaluator.ts (processes all items in batch).\nconst items = $input.all();\nconst anchors = $('Draft Input Anchor').all();\nconst DEDUP_MS = 30 * 24 * 60 * 60 * 1000;\nconst MAX_NOTE = 300;\nconst MAX_WORDS = 120;\nconst MAX_RETRIES = 3;\nconst now = Date.now();\n\nconst STOP = new Set(['about','after','also','always','another','around','because','before','being','between','could','doing','during','every','first','found','great','hello','having','helps','heres','looking','maybe','might','never','other','please','quick','really','reach','reaching','share','should','since','something','still','thanks','thank','their','there','these','thing','think','those','through','today','under','using','wanted','where','which','while','would','yours','connect','note']);\nconst sigTokens = (t) => String(t || '').toLowerCase().replace(/[^a-z0-9\\s]/g, ' ').split(/\\s+/).filter((w) => w.length >= 4 && !STOP.has(w));\n\nconst extractDraft = (raw) => {\n  if (raw?.choices?.[0]?.message?.content) {\n    const content = raw.choices[0].message.content;\n    if (typeof content === 'string') {\n      try { return JSON.parse(content); } catch { return {}; }\n    }\n    return content;\n  }\n  return raw || {};\n};\n\nreturn items.map((item, idx) => {\n  const lead = anchors[idx]?.json || item.json || {};\n  const draft = extractDraft(item.json);\n  const pref = String(lead.channel_preference || 'both').toLowerCase();\n  const needsLi = pref === 'linkedin' || pref === 'both';\n  const needsEmail = pref === 'email' || pref === 'both';\n\n  const note = String(draft.linkedin_note ?? lead.linkedin_note ?? '').trim();\n  const subject = String(draft.draft_subject ?? lead.draft_subject ?? '').trim();\n  const body = String(draft.draft_body ?? lead.draft_body ?? '').trim();\n  const words = body ? body.split(/\\s+/).length : 0;\n  const snippets = Array.isArray(lead.context_snippets) ? lead.context_snippets.map((s) => String(s).trim()).filter(Boolean) : [];\n  const snippetCorpus = snippets.join(' ').toLowerCase();\n  const iter = Number(lead.qa_iterations || 0) + 1;\n\n  const reasons = [];\n  const flags = [...(Array.isArray(lead.safety_flags) ? lead.safety_flags : [])];\n  let iter1Pass = true, iter2Pass = true, iter3Pass = true, iter4Pass = true;\n\n  // Iter 1: Structural & Length\n  if (needsLi && note.length === 0) { iter1Pass = false; reasons.push('[Iter 1] LinkedIn note is empty.'); flags.push('LINKEDIN_NOTE_EMPTY'); }\n  if (needsLi && note.length > MAX_NOTE) { iter1Pass = false; reasons.push(`[Iter 1] LinkedIn note is ${note.length} chars (max ${MAX_NOTE}).`); flags.push('LINKEDIN_NOTE_TOO_LONG'); }\n  if (needsEmail && !subject) { iter1Pass = false; reasons.push('[Iter 1] Email draft_subject is empty.'); flags.push('SUBJECT_EMPTY'); }\n  if (needsEmail && words === 0) { iter1Pass = false; reasons.push('[Iter 1] Email draft_body is empty.'); flags.push('EMAIL_BODY_EMPTY'); }\n  if (needsEmail && words > MAX_WORDS) { iter1Pass = false; reasons.push(`[Iter 1] Email draft_body is ${words} words (max ${MAX_WORDS}).`); flags.push('EMAIL_BODY_TOO_LONG'); }\n\n  // Iter 2: Grounding & Anti-Hallucination\n  const combined = `${note}\\n${subject}\\n${body}`;\n  const combinedLower = combined.toLowerCase();\n  if (/\\b(mutual connection|common connection|suggested i reach out|introduced us|referred me to you)\\b/i.test(combined)) {\n    iter2Pass = false; reasons.push('[Iter 2] Invented mutual connection claim.'); flags.push('INVENTED_CONNECTION');\n  }\n  if (/\\b(following up on our (?:call|chat|meeting|conversation)|great (?:meeting|speaking with|talking with) you|as we discussed|since we last spoke|thanks for (?:replying|getting back))\\b/i.test(combined)) {\n    iter2Pass = false; reasons.push('[Iter 2] Invented prior interaction claim.'); flags.push('INVENTED_INTERACTION');\n  }\n  const metrics = combined.match(/(?:\\$\\d[\\d,.]*|\\b\\d+(?:\\.\\d+)?%|\\b\\d+x\\b)/gi) || [];\n  for (const m of metrics) {\n    if (!snippetCorpus.includes(m.toLowerCase())) {\n      iter2Pass = false; reasons.push(`[Iter 2] Ungrounded metric \"${m}\" not in context_snippets.`); flags.push('UNGROUNDED_METRIC');\n    }\n  }\n  if (snippets.length > 0) {\n    const baseTok = new Set(sigTokens(`${lead.name || ''} ${lead.company || ''} ${lead.role || ''}`));\n    const snipTok = sigTokens(snippetCorpus).filter((t) => !baseTok.has(t));\n    const checkTok = snipTok.length > 0 ? snipTok : sigTokens(snippetCorpus);\n    if (checkTok.length > 0 && !checkTok.some((t) => combinedLower.includes(t))) {\n      iter2Pass = false; reasons.push('[Iter 2] Draft does not reference any concrete detail from context_snippets.'); flags.push('MISSING_SNIPPET_REFERENCE');\n    }\n  }\n\n  // Iter 3: Tone & Compliance (Rubric >= 4/5, zero hard fails)\n  let toneScore = 5;\n  let hardFail = false;\n  if (/\\b\\d{3}-\\d{2}-\\d{4}\\b|\\bsk-[a-zA-Z0-9]{16,}\\b|\\bghp_[a-zA-Z0-9]{20,}\\b|\\bBearer\\s+[A-Za-z0-9\\-._~+/]+=*/i.test(combined)) {\n    toneScore -= 2; hardFail = true; reasons.push('[Iter 3] Potential PII or secret leakage detected.'); flags.push('PII_LEAKAGE');\n  }\n  if (/^\\s*(?:re|fwd):/i.test(subject) || /\\b(guaranteed roi|100% free|risk[- ]free|guaranteed results)\\b/i.test(combined)) {\n    toneScore -= 2; hardFail = true; reasons.push('[Iter 3] Prohibited or deceptive claim detected.'); flags.push('PROHIBITED_CLAIM');\n  }\n  if (/\\b(act now|limited time|last chance|expires today|don't miss out|final notice|urgent|immediately)\\b/i.test(combined)) {\n    toneScore -= 1; reasons.push('[Iter 3] Spammy urgency phrasing detected.'); flags.push('SPAM_URGENCY');\n  }\n  if ((combined.match(/!/g) || []).length >= 3) {\n    toneScore -= 1; reasons.push('[Iter 3] Excessive exclamation marks.'); flags.push('EXCESSIVE_PUNCTUATION');\n  }\n  if (body && !/\\b(no worries|no pressure|not a fit|not relevant|opt[- ]out|unsubscribe|open to|worth a|prefer)\\b/i.test(body)) {\n    toneScore -= 1; reasons.push('[Iter 3] Email body lacks low-friction CTA or polite opt-out.'); flags.push('MISSING_LOW_FRICTION_OPT_OUT');\n  }\n  toneScore = Math.max(0, toneScore);\n  iter3Pass = !hardFail && toneScore >= 4;\n\n  // Iter 4: Channel Readiness\n  const emailValid = /^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$/.test(String(lead.email || '').trim());\n  const liValid = /^https?:\\/\\/(www\\.)?linkedin\\.com\\/in\\/[a-zA-Z0-9\\-_%]+\\/?(\\?.*)?$/.test(String(lead.linkedin_url || '').trim());\n  const lastMs = lead.last_contacted_at ? Date.parse(lead.last_contacted_at) : NaN;\n  const within30d = !Number.isNaN(lastMs) && (now - lastMs) < DEDUP_MS;\n  if (needsEmail && !emailValid) { iter4Pass = false; reasons.push('[Iter 4] Invalid email format.'); flags.push('INVALID_EMAIL'); }\n  if (needsLi && !liValid) { iter4Pass = false; reasons.push('[Iter 4] Invalid LinkedIn /in/ profile URL.'); flags.push('INVALID_LINKEDIN_URL'); }\n  if (within30d) { iter4Pass = false; reasons.push('[Iter 4] Duplicate outreach within 30-day window.'); flags.push('DUPLICATE_OUTREACH_30D'); }\n\n  const passed = iter1Pass && iter2Pass && iter3Pass && iter4Pass;\n  const overallScore = Number((((Number(iter1Pass) + Number(iter2Pass) + (toneScore / 5) + Number(iter4Pass)) / 4) * 5).toFixed(2));\n  const uniqueFlags = Array.from(new Set(flags));\n\n  let nextStatus;\n  if (passed) nextStatus = 'STAGED';\n  else if (uniqueFlags.includes('DUPLICATE_OUTREACH_30D')) nextStatus = 'SKIPPED';\n  else if (uniqueFlags.includes('INVALID_LINKEDIN_URL')) nextStatus = 'INVALID_URL';\n  else if (iter >= MAX_RETRIES) nextStatus = 'MANUAL_REVIEW';\n  else nextStatus = 'DRAFTING';\n\n  return {\n    json: {\n      ...lead,\n      linkedin_note: note,\n      draft_subject: subject,\n      draft_body: body,\n      qa_iterations: iter,\n      qa_passed: passed,\n      qa_score: overallScore,\n      safety_flags: passed ? [] : uniqueFlags,\n      qa_failure_context: reasons.join('\\n'),\n      previous_draft_json: JSON.stringify({ linkedin_note: note, draft_subject: subject, draft_body: body }),\n      status: nextStatus,\n      updated_at: new Date(now).toISOString(),\n    },\n  };\n});"
+      },
+      "id": "qa-4-iter-evaluator",
+      "name": "4-Iter QA Evaluator",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2380, 320]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-qa-staged",
+              "leftValue": "={{ $json.status }}",
+              "rightValue": "STAGED",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "qa-gate-router",
+      "name": "QA Passed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [2600, 320]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-qa-retry",
+              "leftValue": "={{ $json.status }}",
+              "rightValue": "DRAFTING",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            },
+            {
+              "id": "cond-qa-under-3",
+              "leftValue": "={{ Number($json.qa_iterations || 0) }}",
+              "rightValue": 3,
+              "operator": {
+                "type": "number",
+                "operation": "lt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "qa-escalate-or-retry",
+      "name": "QA Retry (<3) or Escalate?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [2600, 560]
+    },
+    {
+      "parameters": {
+        "resource": "sheet",
+        "operation": "update",
+        "documentId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_OUTREACH_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Leads",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "lead_id": "={{ $json.lead_id }}",
+            "status": "={{ $json.status }}",
+            "draft_subject": "={{ $json.draft_subject || '' }}",
+            "draft_body": "={{ $json.draft_body || '' }}",
+            "linkedin_note": "={{ $json.linkedin_note || '' }}",
+            "qa_score": "={{ $json.qa_score ?? '' }}",
+            "safety_flags": "={{ JSON.stringify($json.safety_flags || []) }}",
+            "qa_iterations": "={{ $json.qa_iterations ?? 0 }}",
+            "updated_at": "={{ $json.updated_at || $now.toISO() }}"
+          },
+          "matchingColumns": [
+            "lead_id"
+          ],
+          "schema": []
+        },
+        "options": {}
+      },
+      "id": "hitl-stage-sheet",
+      "name": "HITL Stage: Update Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [2860, 220],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-needs-gmail-draft",
+              "leftValue": "={{ ['email', 'both'].includes(String($('4-Iter QA Evaluator').item.json.channel_preference || 'both').toLowerCase()) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "needs-gmail-draft",
+      "name": "Needs Gmail Draft?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [3080, 220]
+    },
+    {
+      "parameters": {
+        "resource": "draft",
+        "operation": "create",
+        "sendTo": "={{ $('4-Iter QA Evaluator').item.json.email }}",
+        "subject": "={{ $('4-Iter QA Evaluator').item.json.draft_subject }}",
+        "emailType": "text",
+        "message": "={{ $('4-Iter QA Evaluator').item.json.draft_body }}",
+        "options": {}
+      },
+      "id": "hitl-stage-gmail-draft",
+      "name": "HITL Stage: Gmail Create Draft",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [3300, 140],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "resource": "sheet",
+        "operation": "update",
+        "documentId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_OUTREACH_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Leads",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "lead_id": "={{ $json.lead_id }}",
+            "status": "={{ $json.status }}",
+            "safety_flags": "={{ JSON.stringify($json.safety_flags || []) }}",
+            "qa_score": "={{ $json.qa_score ?? '' }}",
+            "qa_iterations": "={{ $json.qa_iterations ?? 0 }}",
+            "updated_at": "={{ $json.updated_at || $now.toISO() }}"
+          },
+          "matchingColumns": [
+            "lead_id"
+          ],
+          "schema": []
+        },
+        "options": {}
+      },
+      "id": "persist-non-staged-lead",
+      "name": "Persist Non-Staged Lead (No Draft)",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [2860, 620],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "resource": "task",
+        "operation": "create",
+        "task": "@default",
+        "title": "Review staged outreach batch (HITL Gate)",
+        "additionalFields": {
+          "notes": "Batch prep complete. Review STAGED and MANUAL_REVIEW rows in Google Sheets, verify Gmail Drafts, set approved rows to status=APPROVED with approved_by & approved_at, then run 'Manual Execute Approved Leads'."
+        }
+      },
+      "id": "hitl-create-gtask",
+      "name": "HITL Notify: Google Tasks",
+      "type": "n8n-nodes-base.googleTasks",
+      "typeVersion": 1,
+      "position": [860, 180],
+      "executeOnce": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {},
+      "id": "trigger-manual-execute",
+      "name": "Manual Execute Approved Leads",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [180, 960]
+    },
+    {
+      "parameters": {
+        "resource": "sheet",
+        "operation": "read",
+        "documentId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_OUTREACH_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Leads",
+          "mode": "name"
+        },
+        "options": {
+          "dataLocationOnSheet": {
+            "values": {
+              "rangeDefinition": "detectAutomatically"
+            }
+          }
+        }
+      },
+      "id": "hitl-read-approved-rows",
+      "name": "HITL Read Approved Rows from Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [420, 960],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "jsCode": "// Enforce all 5 Safety Gates before any send (processes all rows from Sheet).\nconst rows = $input.all().map((i) => i.json);\nconst now = new Date();\nconst todayKey = now.toISOString().slice(0, 10);\nconst DEDUP_MS = 30 * 24 * 60 * 60 * 1000;\nconst DAILY_LI_CAP = 20;\nconst DAILY_EMAIL_CAP = 30;\n\nconst normEmail = (e) => String(e || '').trim().toLowerCase();\nconst normLi = (u) => String(u || '').trim().toLowerCase().split('?')[0].replace(/\\/+$/, '');\nconst parseArr = (v) => {\n  if (Array.isArray(v)) return v;\n  if (typeof v === 'string' && v.trim()) {\n    try { const p = JSON.parse(v); return Array.isArray(p) ? p : [v.trim()]; } catch { return [v.trim()]; }\n  }\n  return [];\n};\n\n// Count today's SENT usage and build 30-day dedup set from existing Sheet rows\nlet liSentToday = 0;\nlet emailSentToday = 0;\nconst recentEmails = new Set();\nconst recentLi = new Set();\n\nfor (const r of rows) {\n  const st = String(r.status || '').toUpperCase();\n  const pref = String(r.channel_preference || 'both').toLowerCase();\n  const ts = r.last_contacted_at ? Date.parse(r.last_contacted_at) : NaN;\n  if (st === 'SENT' && !Number.isNaN(ts)) {\n    const rowDay = new Date(ts).toISOString().slice(0, 10);\n    if (rowDay === todayKey) {\n      if (pref === 'linkedin' || pref === 'both') liSentToday += 1;\n      if (pref === 'email' || pref === 'both') emailSentToday += 1;\n    }\n  }\n  if (!Number.isNaN(ts) && (now.getTime() - ts) < DEDUP_MS) {\n    if (normEmail(r.email)) recentEmails.add(normEmail(r.email));\n    if (normLi(r.linkedin_url)) recentLi.add(normLi(r.linkedin_url));\n  }\n}\n\nconst secretRe = /\\b(li_at|JSESSIONID)\\s*=|\\bBearer\\s+[A-Za-z0-9\\-._~+/]+=*|\\bsk-[A-Za-z0-9]{16,}\\b|\\bAIza[0-9A-Za-z\\-_]{20,}\\b|\\b(password|passwd|secret_token)\\s*[:=]\\s*\\S+/i;\n\nreturn rows.map((d) => {\n  const pref = String(d.channel_preference || 'both').toLowerCase();\n  const needsLi = pref === 'linkedin' || pref === 'both';\n  const needsEmail = pref === 'email' || pref === 'both';\n  const flags = parseArr(d.safety_flags);\n  const blocks = [];\n\n  // Gate 1: HITL Approval\n  if (String(d.status || '').toUpperCase() !== 'APPROVED') blocks.push('NOT_APPROVED');\n  if (!String(d.approved_by || '').trim()) blocks.push('MISSING_APPROVED_BY');\n  const appTs = d.approved_at ? Date.parse(d.approved_at) : NaN;\n  if (Number.isNaN(appTs)) blocks.push('INVALID_APPROVED_AT');\n  if (flags.length > 0) blocks.push('NON_EMPTY_SAFETY_FLAGS');\n\n  // Gate 2: Daily Caps\n  if (needsLi && liSentToday >= DAILY_LI_CAP) blocks.push('DAILY_LINKEDIN_CAP_REACHED');\n  if (needsEmail && emailSentToday >= DAILY_EMAIL_CAP) blocks.push('DAILY_EMAIL_CAP_REACHED');\n\n  // Gate 3: 30-day Dedup\n  const selfTs = d.last_contacted_at ? Date.parse(d.last_contacted_at) : NaN;\n  if ((!Number.isNaN(selfTs) && (now.getTime() - selfTs) < DEDUP_MS) || recentEmails.has(normEmail(d.email)) || recentLi.has(normLi(d.linkedin_url))) {\n    blocks.push('DEDUP_LOCKED_30D');\n  }\n\n  // Gate 4: Inline Secret Scan\n  if (secretRe.test(`${d.linkedin_note || ''} ${d.draft_body || ''} ${d.draft_subject || ''}`)) {\n    blocks.push('INLINE_SECRET_DETECTED');\n  }\n\n  // Gate 5: Kill Switch check\n  if (flags.some((f) => /CAPTCHA|KILL_SWITCH|HTTP_401|HTTP_403|HTTP_429/.test(String(f)))) {\n    blocks.push('KILL_SWITCH_ACTIVE');\n  }\n\n  const allowed = blocks.length === 0;\n  if (allowed) {\n    if (needsLi) liSentToday += 1;\n    if (needsEmail) emailSentToday += 1;\n  }\n\n  const jitterSec = 15 + Math.floor(Math.random() * 76);\n  return {\n    json: {\n      ...d,\n      channel_preference: pref,\n      gate_allowed: allowed,\n      blocking_gates: blocks,\n      jitter_sec: jitterSec,\n    },\n  };\n});"
+      },
+      "id": "safety-gates-caps-jitter",
+      "name": "Safety Gates 1-5: Approval, Caps, Dedup & Kill Switch",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [660, 960]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-all-gates-passed",
+              "leftValue": "={{ $json.gate_allowed }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "hitl-approval-gate",
+      "name": "All Safety Gates Passed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [900, 960]
+    },
+    {
+      "parameters": {
+        "amount": "={{ $json.jitter_sec }}",
+        "unit": "seconds"
+      },
+      "id": "jitter-wait",
+      "name": "Apply Randomized Jitter (15-90s)",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [1120, 960]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-send-li",
+              "leftValue": "={{ ['linkedin', 'both'].includes(String($('Safety Gates 1-5: Approval, Caps, Dedup & Kill Switch').item.json.channel_preference || 'both').toLowerCase()) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "send-linkedin-check",
+      "name": "Send LinkedIn Channel?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1340, 960]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://REPLACE_WITH_BROWSER_USE_ENDPOINT/execute",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ ({ profileRef: 'browser-use://authenticated-chrome-profile', targetUrl: $('Safety Gates 1-5: Approval, Caps, Dedup & Kill Switch').item.json.linkedin_url, note: $('Safety Gates 1-5: Approval, Caps, Dedup & Kill Switch').item.json.linkedin_note, maxNoteChars: 300, dryRun: false }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "execution-linkedin-browser-use",
+      "name": "Execution: LinkedIn Send",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1580, 860],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-send-email",
+              "leftValue": "={{ ['email', 'both'].includes(String($('Safety Gates 1-5: Approval, Caps, Dedup & Kill Switch').item.json.channel_preference || 'both').toLowerCase()) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "send-email-check",
+      "name": "Send Email Channel?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1820, 960]
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "send",
+        "sendTo": "={{ $('Safety Gates 1-5: Approval, Caps, Dedup & Kill Switch').item.json.email }}",
+        "subject": "={{ $('Safety Gates 1-5: Approval, Caps, Dedup & Kill Switch').item.json.draft_subject }}",
+        "emailType": "text",
+        "message": "={{ $('Safety Gates 1-5: Approval, Caps, Dedup & Kill Switch').item.json.draft_body }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "execution-gmail-send",
+      "name": "Execution: Gmail Send",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [2060, 880],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "resource": "sheet",
+        "operation": "update",
+        "documentId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_OUTREACH_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Leads",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "lead_id": "={{ $('Safety Gates 1-5: Approval, Caps, Dedup & Kill Switch').item.json.lead_id }}",
+            "status": "SENT",
+            "last_contacted_at": "={{ $now.toISO() }}",
+            "updated_at": "={{ $now.toISO() }}"
+          },
+          "matchingColumns": [
+            "lead_id"
+          ],
+          "schema": []
+        },
+        "options": {}
+      },
+      "id": "persist-sent-state",
+      "name": "Persist State: SENT",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [2300, 960],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {},
+      "id": "kill-switch-error-trigger",
+      "name": "Kill Switch Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [1820, 1280]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalize kill-switch event details for alerting (never logs secrets).\nconst d = $input.first()?.json || {};\nconst rawMsg = d.execution?.error?.message || d.error?.message || d.message || 'Unknown error';\nconst signal = /401/.test(rawMsg) ? 'HTTP_401' : (/403/.test(rawMsg) ? 'HTTP_403' : (/429/.test(rawMsg) ? 'HTTP_429' : (/captcha|checkpoint/i.test(rawMsg) ? 'CAPTCHA_DETECTED' : 'KILL_SWITCH_TRIGGERED')));\nreturn [{\n  json: {\n    lead_id: d.lead_id || '',\n    status: 'PAUSED_KILL_SWITCH',\n    signal,\n    reason: String(rawMsg).slice(0, 300),\n    safety_flags: JSON.stringify([signal]),\n    updated_at: new Date().toISOString(),\n  },\n}];"
+      },
+      "id": "kill-switch-handler",
+      "name": "Kill Switch: Pause Queue",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2060, 1280]
+    },
+    {
+      "parameters": {
+        "resource": "task",
+        "operation": "create",
+        "task": "@default",
+        "title": "={{ 'URGENT Kill Switch: ' + $json.signal }}",
+        "additionalFields": {
+          "notes": "={{ 'Automation paused at ' + $json.updated_at + '. Reason: ' + $json.reason + '. Inspect n8n executions and clear safety flags before resuming.' }}"
+        }
+      },
+      "id": "kill-switch-alert-task",
+      "name": "Kill Switch: Alert Google Tasks",
+      "type": "n8n-nodes-base.googleTasks",
+      "typeVersion": 1,
+      "position": [2300, 1280],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    }
+  ],
+  "connections": {
+    "Daily Schedule Trigger": {
+      "main": [
+        [
+          { "node": "Ingestion: Sheets Read", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Ingestion: Sheets Read": {
+      "main": [
+        [
+          { "node": "Pre-Check: 30d Dedup & URL", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Pre-Check: 30d Dedup & URL": {
+      "main": [
+        [
+          { "node": "Eligible for Enrichment?", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Eligible for Enrichment?": {
+      "main": [
+        [
+          { "node": "Batch of 10 Leads", "type": "main", "index": 0 }
+        ],
+        [
+          { "node": "Needs Sheet Status Update?", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Needs Sheet Status Update?": {
+      "main": [
+        [
+          { "node": "Persist Pre-Check Skipped / Invalid", "type": "main", "index": 0 }
+        ],
+        []
+      ]
+    },
+    "Batch of 10 Leads": {
+      "main": [
+        [
+          { "node": "HITL Notify: Google Tasks", "type": "main", "index": 0 }
+        ],
+        [
+          { "node": "Enrichment: Browser Use Live Session", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Enrichment: Browser Use Live Session": {
+      "main": [
+        [
+          { "node": "Merge Enrichment Result", "type": "main", "index": 0 }
+        ],
+        [
+          { "node": "Kill Switch: Pause Queue", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Merge Enrichment Result": {
+      "main": [
+        [
+          { "node": "Enrichment Valid?", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Enrichment Valid?": {
+      "main": [
+        [
+          { "node": "Draft Input Anchor", "type": "main", "index": 0 }
+        ],
+        [
+          { "node": "Persist Non-Staged Lead (No Draft)", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Draft Input Anchor": {
+      "main": [
+        [
+          { "node": "Drafting: Personalization LLM", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Drafting: Personalization LLM": {
+      "main": [
+        [
+          { "node": "4-Iter QA Evaluator", "type": "main", "index": 0 }
+        ],
+        [
+          { "node": "Kill Switch: Pause Queue", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "4-Iter QA Evaluator": {
+      "main": [
+        [
+          { "node": "QA Passed?", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "QA Passed?": {
+      "main": [
+        [
+          { "node": "HITL Stage: Update Sheet", "type": "main", "index": 0 }
+        ],
+        [
+          { "node": "QA Retry (<3) or Escalate?", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "QA Retry (<3) or Escalate?": {
+      "main": [
+        [
+          { "node": "Draft Input Anchor", "type": "main", "index": 0 }
+        ],
+        [
+          { "node": "Persist Non-Staged Lead (No Draft)", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "HITL Stage: Update Sheet": {
+      "main": [
+        [
+          { "node": "Needs Gmail Draft?", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Needs Gmail Draft?": {
+      "main": [
+        [
+          { "node": "HITL Stage: Gmail Create Draft", "type": "main", "index": 0 }
+        ],
+        [
+          { "node": "Collect Batch Results", "type": "main", "index": 1 }
+        ]
+      ]
+    },
+    "HITL Stage: Gmail Create Draft": {
+      "main": [
+        [
+          { "node": "Collect Batch Results", "type": "main", "index": 0 }
+        ],
+        [
+          { "node": "Kill Switch: Pause Queue", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Persist Non-Staged Lead (No Draft)": {
+      "main": [
+        [
+          { "node": "Collect Batch Results", "type": "main", "index": 2 }
+        ]
+      ]
+    },
+    "Collect Batch Results": {
+      "main": [
+        [
+          { "node": "Batch of 10 Leads", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Manual Execute Approved Leads": {
+      "main": [
+        [
+          { "node": "HITL Read Approved Rows from Sheet", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "HITL Read Approved Rows from Sheet": {
+      "main": [
+        [
+          { "node": "Safety Gates 1-5: Approval, Caps, Dedup & Kill Switch", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Safety Gates 1-5: Approval, Caps, Dedup & Kill Switch": {
+      "main": [
+        [
+          { "node": "All Safety Gates Passed?", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "All Safety Gates Passed?": {
+      "main": [
+        [
+          { "node": "Apply Randomized Jitter (15-90s)", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Apply Randomized Jitter (15-90s)": {
+      "main": [
+        [
+          { "node": "Send LinkedIn Channel?", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Send LinkedIn Channel?": {
+      "main": [
+        [
+          { "node": "Execution: LinkedIn Send", "type": "main", "index": 0 }
+        ],
+        [
+          { "node": "Send Email Channel?", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Execution: LinkedIn Send": {
+      "main": [
+        [
+          { "node": "Send Email Channel?", "type": "main", "index": 0 }
+        ],
+        [
+          { "node": "Kill Switch: Pause Queue", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Send Email Channel?": {
+      "main": [
+        [
+          { "node": "Execution: Gmail Send", "type": "main", "index": 0 }
+        ],
+        [
+          { "node": "Persist State: SENT", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Execution: Gmail Send": {
+      "main": [
+        [
+          { "node": "Persist State: SENT", "type": "main", "index": 0 }
+        ],
+        [
+          { "node": "Kill Switch: Pause Queue", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Kill Switch Error Trigger": {
+      "main": [
+        [
+          { "node": "Kill Switch: Pause Queue", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Kill Switch: Pause Queue": {
+      "main": [
+        [
+          { "node": "Kill Switch: Alert Google Tasks", "type": "main", "index": 0 }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "timezone": "UTC"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}
