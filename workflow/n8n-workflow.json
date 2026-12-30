@@ -3,7 +3,7 @@
   "nodes": [
     {
       "parameters": {
-        "content": "## Setup Checklist (Required Before Activating)\n\n1. **Create & select Credentials in n8n UI (never use `$env` or paste tokens into fields):**\n   - Google Sheets OAuth2 (`googleSheetsOAuth2Api`) on all 6 Google Sheets nodes\n   - Gmail OAuth2 (`gmailOAuth2`) on both Gmail nodes (Draft & Send)\n   - Google Tasks OAuth2 (`googleTasksOAuth2Api`) on both Google Tasks nodes (HITL Notify & Kill Switch Alert)\n   - Header Auth (`httpHeaderAuth`) on Browser Use Enrichment & LinkedIn Send nodes\n   - Bearer Auth (`httpBearerAuth`) on Drafting LLM node\n2. **Replace placeholder values:**\n   - `REPLACE_WITH_OUTREACH_SHEET_ID` on all 6 Google Sheets nodes\n   - `https://REPLACE_WITH_BROWSER_USE_ENDPOINT` on Enrichment & LinkedIn Send nodes\n   - `https://REPLACE_WITH_LLM_ENDPOINT/v1/chat/completions` & `REPLACE_WITH_MODEL_ID` on Drafting LLM node\n3. **Google Sheet `Leads` tab headers (Row 1):**\n   `lead_id, name, company, role, linkedin_url, email, context_snippets, channel_preference, status, draft_subject, draft_body, linkedin_note, qa_score, safety_flags, last_contacted_at, qa_iterations, updated_at, approved_by, approved_at`\n4. **Two separate triggers (HITL safety):**\n   - `Daily Schedule Trigger` ONLY enriches, drafts, runs 4-iter QA, updates Sheet, creates Gmail Drafts, and creates a Google Task.\n   - `Manual Execute Approved Leads` ONLY runs when you explicitly trigger it after approving rows (`status=APPROVED`, `approved_by`, `approved_at`).",
+        "content": "## Setup Checklist (Required Before Activating)\n\n1. **Create & select Credentials in n8n UI (never use `$env` or paste tokens into fields):**\n   - Google Sheets OAuth2 (`googleSheetsOAuth2Api`) on all 10 Google Sheets nodes\n   - Gmail OAuth2 (`gmailOAuth2`) on both Gmail nodes (Draft & Send)\n   - Google Tasks OAuth2 (`googleTasksOAuth2Api`) on all 4 Google Tasks nodes (HITL Notify, Blocked Lead Notify, Blocked Lead Write Error, Kill Switch Alert)\n   - Header Auth (`httpHeaderAuth`) on Browser Use Enrichment & LinkedIn Send nodes\n   - Bearer Auth (`httpBearerAuth`) on Drafting LLM node\n2. **Replace placeholder values:**\n   - `REPLACE_WITH_OUTREACH_SHEET_ID` on all 10 Google Sheets nodes\n   - `https://REPLACE_WITH_BROWSER_USE_ENDPOINT` on Enrichment & LinkedIn Send nodes\n   - `https://REPLACE_WITH_LLM_ENDPOINT/v1/chat/completions` & `REPLACE_WITH_MODEL_ID` on Drafting LLM node\n3. **Google Sheet `Leads` tab headers (Row 1):**\n   `lead_id, name, company, role, linkedin_url, email, context_snippets, channel_preference, status, draft_subject, draft_body, linkedin_note, qa_score, safety_flags, last_contacted_at, qa_iterations, updated_at, approved_by, approved_at, blocked_reasons, blocked_reason_summary, blocked_at, workflow_id, execution_id`\n4. **Google Sheet `System_State` tab headers (Row 1 + Row 2 initial state):**\n   Row 1: `key, kill_switch_active, reason, signal, triggered_at, triggered_by_execution_id, manual_reset_required, updated_at`\n   Row 2: `kill_switch, false, , , , , false, `\n5. **Two separate triggers (HITL safety + persistent Pre-Flight Kill Switch gate):**\n   - `Daily Schedule Trigger` checks `System_State` first, then ONLY enriches, drafts, runs 4-iter QA, updates Sheet, creates Gmail Drafts, and creates a Google Task.\n   - `Manual Execute Approved Leads` checks `System_State` first, records/notifies blocked `APPROVED` leads on `All Safety Gates Passed?` `false`, and only sends passing leads.",
         "height": 340,
         "width": 720,
         "color": 4
@@ -29,7 +29,78 @@
       "name": "Daily Schedule Trigger",
       "type": "n8n-nodes-base.scheduleTrigger",
       "typeVersion": 1.2,
-      "position": [180, 320]
+      "position": [-260, 320]
+    },
+    {
+      "parameters": {
+        "resource": "sheet",
+        "operation": "read",
+        "documentId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_OUTREACH_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "System_State",
+          "mode": "name"
+        },
+        "options": {
+          "dataLocationOnSheet": {
+            "values": {
+              "rangeDefinition": "detectAutomatically"
+            }
+          }
+        }
+      },
+      "id": "preflight-read-kill-switch-prep",
+      "name": "Pre-Flight: Read Kill Switch (Prep)",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [-40, 320],
+      "alwaysOutputData": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-ks-active-prep",
+              "leftValue": "={{ $('Pre-Flight: Read Kill Switch (Prep)').all().some((i) => String(i.json?.key || '').trim() === 'kill_switch' && (i.json?.kill_switch_active === true || String(i.json?.kill_switch_active || '').trim().toLowerCase() === 'true')) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "preflight-ks-active-prep",
+      "name": "Kill Switch Active? (Prep)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [180, 320],
+      "executeOnce": true
+    },
+    {
+      "parameters": {},
+      "id": "preflight-exit-paused-prep",
+      "name": "Pre-Flight Exit: Paused (Prep)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [180, 120]
     },
     {
       "parameters": {
@@ -525,7 +596,78 @@
       "name": "Manual Execute Approved Leads",
       "type": "n8n-nodes-base.manualTrigger",
       "typeVersion": 1,
-      "position": [180, 960]
+      "position": [-260, 960]
+    },
+    {
+      "parameters": {
+        "resource": "sheet",
+        "operation": "read",
+        "documentId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_OUTREACH_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "System_State",
+          "mode": "name"
+        },
+        "options": {
+          "dataLocationOnSheet": {
+            "values": {
+              "rangeDefinition": "detectAutomatically"
+            }
+          }
+        }
+      },
+      "id": "preflight-read-kill-switch-exec",
+      "name": "Pre-Flight: Read Kill Switch (Exec)",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [-40, 960],
+      "alwaysOutputData": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-ks-active-exec",
+              "leftValue": "={{ $('Pre-Flight: Read Kill Switch (Exec)').all().some((i) => String(i.json?.key || '').trim() === 'kill_switch' && (i.json?.kill_switch_active === true || String(i.json?.kill_switch_active || '').trim().toLowerCase() === 'true')) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "preflight-ks-active-exec",
+      "name": "Kill Switch Active? (Exec)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [180, 960],
+      "executeOnce": true
+    },
+    {
+      "parameters": {},
+      "id": "preflight-exit-paused-exec",
+      "name": "Pre-Flight Exit: Paused (Exec)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [180, 760]
     },
     {
       "parameters": {
@@ -560,7 +702,7 @@
     },
     {
       "parameters": {
-        "jsCode": "// Enforce all 5 Safety Gates before any send (processes all rows from Sheet).\nconst rows = $input.all().map((i) => i.json);\nconst now = new Date();\nconst todayKey = now.toISOString().slice(0, 10);\nconst DEDUP_MS = 30 * 24 * 60 * 60 * 1000;\nconst DAILY_LI_CAP = 20;\nconst DAILY_EMAIL_CAP = 30;\n\nconst normEmail = (e) => String(e || '').trim().toLowerCase();\nconst normLi = (u) => String(u || '').trim().toLowerCase().split('?')[0].replace(/\\/+$/, '');\nconst parseArr = (v) => {\n  if (Array.isArray(v)) return v;\n  if (typeof v === 'string' && v.trim()) {\n    try { const p = JSON.parse(v); return Array.isArray(p) ? p : [v.trim()]; } catch { return [v.trim()]; }\n  }\n  return [];\n};\n\n// Count today's SENT usage and build 30-day dedup set from existing Sheet rows\nlet liSentToday = 0;\nlet emailSentToday = 0;\nconst recentEmails = new Set();\nconst recentLi = new Set();\n\nfor (const r of rows) {\n  const st = String(r.status || '').toUpperCase();\n  const pref = String(r.channel_preference || 'both').toLowerCase();\n  const ts = r.last_contacted_at ? Date.parse(r.last_contacted_at) : NaN;\n  if (st === 'SENT' && !Number.isNaN(ts)) {\n    const rowDay = new Date(ts).toISOString().slice(0, 10);\n    if (rowDay === todayKey) {\n      if (pref === 'linkedin' || pref === 'both') liSentToday += 1;\n      if (pref === 'email' || pref === 'both') emailSentToday += 1;\n    }\n  }\n  if (!Number.isNaN(ts) && (now.getTime() - ts) < DEDUP_MS) {\n    if (normEmail(r.email)) recentEmails.add(normEmail(r.email));\n    if (normLi(r.linkedin_url)) recentLi.add(normLi(r.linkedin_url));\n  }\n}\n\nconst secretRe = /\\b(li_at|JSESSIONID)\\s*=|\\bBearer\\s+[A-Za-z0-9\\-._~+/]+=*|\\bsk-[A-Za-z0-9]{16,}\\b|\\bAIza[0-9A-Za-z\\-_]{20,}\\b|\\b(password|passwd|secret_token)\\s*[:=]\\s*\\S+/i;\n\nreturn rows.map((d) => {\n  const pref = String(d.channel_preference || 'both').toLowerCase();\n  const needsLi = pref === 'linkedin' || pref === 'both';\n  const needsEmail = pref === 'email' || pref === 'both';\n  const flags = parseArr(d.safety_flags);\n  const blocks = [];\n\n  // Gate 1: HITL Approval\n  if (String(d.status || '').toUpperCase() !== 'APPROVED') blocks.push('NOT_APPROVED');\n  if (!String(d.approved_by || '').trim()) blocks.push('MISSING_APPROVED_BY');\n  const appTs = d.approved_at ? Date.parse(d.approved_at) : NaN;\n  if (Number.isNaN(appTs)) blocks.push('INVALID_APPROVED_AT');\n  if (flags.length > 0) blocks.push('NON_EMPTY_SAFETY_FLAGS');\n\n  // Gate 2: Daily Caps\n  if (needsLi && liSentToday >= DAILY_LI_CAP) blocks.push('DAILY_LINKEDIN_CAP_REACHED');\n  if (needsEmail && emailSentToday >= DAILY_EMAIL_CAP) blocks.push('DAILY_EMAIL_CAP_REACHED');\n\n  // Gate 3: 30-day Dedup\n  const selfTs = d.last_contacted_at ? Date.parse(d.last_contacted_at) : NaN;\n  if ((!Number.isNaN(selfTs) && (now.getTime() - selfTs) < DEDUP_MS) || recentEmails.has(normEmail(d.email)) || recentLi.has(normLi(d.linkedin_url))) {\n    blocks.push('DEDUP_LOCKED_30D');\n  }\n\n  // Gate 4: Inline Secret Scan\n  if (secretRe.test(`${d.linkedin_note || ''} ${d.draft_body || ''} ${d.draft_subject || ''}`)) {\n    blocks.push('INLINE_SECRET_DETECTED');\n  }\n\n  // Gate 5: Kill Switch check\n  if (flags.some((f) => /CAPTCHA|KILL_SWITCH|HTTP_401|HTTP_403|HTTP_429/.test(String(f)))) {\n    blocks.push('KILL_SWITCH_ACTIVE');\n  }\n\n  const allowed = blocks.length === 0;\n  if (allowed) {\n    if (needsLi) liSentToday += 1;\n    if (needsEmail) emailSentToday += 1;\n  }\n\n  const jitterSec = 15 + Math.floor(Math.random() * 76);\n  return {\n    json: {\n      ...d,\n      channel_preference: pref,\n      gate_allowed: allowed,\n      blocking_gates: blocks,\n      jitter_sec: jitterSec,\n    },\n  };\n});"
+        "jsCode": "// Enforce all 5 Safety Gates before any send (processes all rows from Sheet).\nconst rows = $input.all().map((i) => i.json);\nconst now = new Date();\nconst todayKey = now.toISOString().slice(0, 10);\nconst DEDUP_MS = 30 * 24 * 60 * 60 * 1000;\nconst DAILY_LI_CAP = 20;\nconst DAILY_EMAIL_CAP = 30;\n\nconst normEmail = (e) => String(e || '').trim().toLowerCase();\nconst normLi = (u) => String(u || '').trim().toLowerCase().split('?')[0].replace(/\\/+$/, '');\nconst parseArr = (v) => {\n  if (Array.isArray(v)) return v;\n  if (typeof v === 'string' && v.trim()) {\n    try { const p = JSON.parse(v); return Array.isArray(p) ? p : [v.trim()]; } catch { return [v.trim()]; }\n  }\n  return [];\n};\n\n// Count today's SENT usage and build 30-day dedup set from existing Sheet rows\nlet liSentToday = 0;\nlet emailSentToday = 0;\nconst recentEmails = new Set();\nconst recentLi = new Set();\n\nfor (const r of rows) {\n  const st = String(r.status || '').toUpperCase();\n  const pref = String(r.channel_preference || 'both').toLowerCase();\n  const ts = r.last_contacted_at ? Date.parse(r.last_contacted_at) : NaN;\n  if (st === 'SENT' && !Number.isNaN(ts)) {\n    const rowDay = new Date(ts).toISOString().slice(0, 10);\n    if (rowDay === todayKey) {\n      if (pref === 'linkedin' || pref === 'both') liSentToday += 1;\n      if (pref === 'email' || pref === 'both') emailSentToday += 1;\n    }\n  }\n  if (!Number.isNaN(ts) && (now.getTime() - ts) < DEDUP_MS) {\n    if (normEmail(r.email)) recentEmails.add(normEmail(r.email));\n    if (normLi(r.linkedin_url)) recentLi.add(normLi(r.linkedin_url));\n  }\n}\n\nconst secretRe = /\\b(li_at|JSESSIONID)\\s*=|\\bBearer\\s+[A-Za-z0-9\\-._~+/]+=*|\\bsk-[A-Za-z0-9]{16,}\\b|\\bAIza[0-9A-Za-z\\-_]{20,}\\b|\\b(password|passwd|secret_token)\\s*[:=]\\s*\\S+/i;\n\nreturn rows.map((d) => {\n  const pref = String(d.channel_preference || 'both').toLowerCase();\n  const needsLi = pref === 'linkedin' || pref === 'both';\n  const needsEmail = pref === 'email' || pref === 'both';\n  const flags = parseArr(d.safety_flags);\n  const blocks = [];\n\n  // Gate 1: HITL Approval\n  if (String(d.status || '').toUpperCase() !== 'APPROVED') blocks.push('NOT_APPROVED');\n  if (!String(d.approved_by || '').trim()) blocks.push('MISSING_APPROVED_BY');\n  const appTs = d.approved_at ? Date.parse(d.approved_at) : NaN;\n  if (Number.isNaN(appTs)) blocks.push('INVALID_APPROVED_AT');\n  if (flags.length > 0) blocks.push('NON_EMPTY_SAFETY_FLAGS');\n\n  // Gate 2: Daily Caps\n  if (needsLi && liSentToday >= DAILY_LI_CAP) blocks.push('DAILY_LINKEDIN_CAP_REACHED');\n  if (needsEmail && emailSentToday >= DAILY_EMAIL_CAP) blocks.push('DAILY_EMAIL_CAP_REACHED');\n\n  // Gate 3: 30-day Dedup\n  const selfTs = d.last_contacted_at ? Date.parse(d.last_contacted_at) : NaN;\n  if ((!Number.isNaN(selfTs) && (now.getTime() - selfTs) < DEDUP_MS) || recentEmails.has(normEmail(d.email)) || recentLi.has(normLi(d.linkedin_url))) {\n    blocks.push('DEDUP_LOCKED_30D');\n  }\n\n  // Gate 4: Inline Secret Scan\n  if (secretRe.test(`${d.linkedin_note || ''} ${d.draft_body || ''} ${d.draft_subject || ''}`)) {\n    blocks.push('INLINE_SECRET_DETECTED');\n  }\n\n  // Gate 5: Kill Switch check\n  if (flags.some((f) => /CAPTCHA|KILL_SWITCH|HTTP_401|HTTP_403|HTTP_429/.test(String(f)))) {\n    blocks.push('KILL_SWITCH_ACTIVE');\n  }\n\n  const allowed = blocks.length === 0;\n  if (allowed) {\n    if (needsLi) liSentToday += 1;\n    if (needsEmail) emailSentToday += 1;\n  }\n\n  const jitterSec = 15 + Math.floor(Math.random() * 76);\n  return {\n    json: {\n      ...d,\n      channel_preference: pref,\n      gate_allowed: allowed,\n      blocking_gates: blocks,\n      daily_li_used: liSentToday,\n      daily_email_used: emailSentToday,\n      daily_li_cap: DAILY_LI_CAP,\n      daily_email_cap: DAILY_EMAIL_CAP,\n      jitter_sec: jitterSec,\n    },\n  };\n});"
       },
       "id": "safety-gates-caps-jitter",
       "name": "Safety Gates 1-5: Approval, Caps, Dedup & Kill Switch",
@@ -597,6 +739,137 @@
       "type": "n8n-nodes-base.if",
       "typeVersion": 2,
       "position": [900, 960]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Normalize blocked-lead payload across ALL failed safety gates (preserves pairedItem).\nconst d = $input.item.json || {};\nconst originalStatus = String(d.status || '').trim().toUpperCase();\nconst existingFlags = Array.isArray(d.safety_flags)\n  ? d.safety_flags.map((f) => String(f))\n  : (typeof d.safety_flags === 'string' && d.safety_flags.trim()\n      ? (() => { try { const p = JSON.parse(d.safety_flags); return Array.isArray(p) ? p.map(String) : [d.safety_flags.trim()]; } catch { return [d.safety_flags.trim()]; } })()\n      : []);\nconst gates = Array.isArray(d.blocking_gates) ? d.blocking_gates.map(String) : [];\n\nconst descriptions = {\n  NOT_APPROVED: `Lead status is \"${originalStatus || 'EMPTY'}\" (required: \"APPROVED\")`,\n  MISSING_APPROVED_BY: `Missing approved_by reviewer identifier (actual: \"${String(d.approved_by || '').trim()}\")`,\n  INVALID_APPROVED_AT: `Missing or invalid ISO approved_at timestamp (actual: \"${String(d.approved_at || '')}\")`,\n  NON_EMPTY_SAFETY_FLAGS: `Existing safety_flags must be empty (actual: ${JSON.stringify(existingFlags)})`,\n  DAILY_LINKEDIN_CAP_REACHED: `LinkedIn daily cap reached (${d.daily_li_used ?? 'unknown'}/${d.daily_li_cap ?? 20} UTC)`,\n  DAILY_EMAIL_CAP_REACHED: `Email daily cap reached (${d.daily_email_used ?? 'unknown'}/${d.daily_email_cap ?? 30} UTC)`,\n  DEDUP_LOCKED_30D: `Contacted within 30-day deduplication window (last_contacted_at: \"${String(d.last_contacted_at || 'cross-row match')}\")`,\n  INLINE_SECRET_DETECTED: 'Draft content matched inline secret/credential pattern',\n  KILL_SWITCH_ACTIVE: `Kill-switch safety flag active (${existingFlags.join(', ')})`,\n};\n\nconst normalizedGates = gates.length > 0 ? Array.from(new Set(gates)) : ['UNKNOWN_SAFETY_GATE_FAILURE'];\nconst blockedReasons = normalizedGates.map((code) => ({\n  code,\n  message: descriptions[code] || `Safety gate failed: ${code}`,\n}));\nconst blockedReasonSummary = blockedReasons.map((r) => `[${r.code}] ${r.message}`).join('; ');\n\n// Map strictly to existing LEAD_STATUSES enum (schema/state-machine.ts)\nlet nextStatus = 'MANUAL_REVIEW';\nif (normalizedGates.includes('KILL_SWITCH_ACTIVE')) nextStatus = 'PAUSED_KILL_SWITCH';\nelse if (normalizedGates.includes('DEDUP_LOCKED_30D')) nextStatus = 'SKIPPED';\n\n// Only record & alert leads that were marked APPROVED (avoid overwriting historical SENT/STAGED/SKIPPED rows)\nconst shouldRecordBlocked = originalStatus === 'APPROVED';\nconst mergedFlags = Array.from(new Set([...existingFlags, ...normalizedGates]));\nconst nowIso = (typeof $now !== 'undefined' && $now?.toISO) ? $now.toISO() : new Date().toISOString();\n\nreturn {\n  json: {\n    lead_id: d.lead_id || '',\n    name: d.name || '',\n    company: d.company || '',\n    role: d.role || '',\n    email: d.email || '',\n    linkedin_url: d.linkedin_url || '',\n    channel_preference: d.channel_preference || '',\n    qa_score: d.qa_score ?? '',\n    qa_iterations: d.qa_iterations ?? 0,\n    last_contacted_at: d.last_contacted_at || '',\n    original_status: originalStatus,\n    status: nextStatus,\n    safety_flags: mergedFlags,\n    blocked_reasons: blockedReasons,\n    blocked_reason_summary: blockedReasonSummary,\n    blocked_at: nowIso,\n    workflow_id: (typeof $workflow !== 'undefined' && $workflow?.id) ? $workflow.id : '',\n    execution_id: (typeof $execution !== 'undefined' && $execution?.id) ? $execution.id : '',\n    should_record_blocked: shouldRecordBlocked,\n    updated_at: nowIso,\n  },\n};"
+      },
+      "id": "build-blocked-lead-payload",
+      "name": "Build Blocked Lead Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 1220]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-should-record-blocked",
+              "leftValue": "={{ $json.should_record_blocked }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "should-record-blocked-lead",
+      "name": "Should Record Blocked Lead?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1120, 1220]
+    },
+    {
+      "parameters": {},
+      "id": "ignore-non-candidate-row",
+      "name": "Ignore Non-Approved Sheet Row",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [1120, 1400]
+    },
+    {
+      "parameters": {
+        "resource": "sheet",
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_OUTREACH_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Leads",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "lead_id": "={{ $json.lead_id }}",
+            "status": "={{ $json.status }}",
+            "safety_flags": "={{ JSON.stringify($json.safety_flags || []) }}",
+            "blocked_reasons": "={{ JSON.stringify($json.blocked_reasons || []) }}",
+            "blocked_reason_summary": "={{ $json.blocked_reason_summary }}",
+            "blocked_at": "={{ $json.blocked_at }}",
+            "workflow_id": "={{ $json.workflow_id }}",
+            "execution_id": "={{ $json.execution_id }}",
+            "updated_at": "={{ $json.updated_at }}"
+          },
+          "matchingColumns": [
+            "lead_id"
+          ],
+          "schema": []
+        },
+        "options": {}
+      },
+      "id": "persist-blocked-lead",
+      "name": "Persist Blocked Lead",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [1340, 1220],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "resource": "task",
+        "operation": "create",
+        "task": "@default",
+        "title": "={{ 'Blocked Lead Review: ' + ($('Build Blocked Lead Payload').item.json.name || $('Build Blocked Lead Payload').item.json.lead_id || 'Unknown') + ' [' + $('Build Blocked Lead Payload').item.json.status + ']' }}",
+        "additionalFields": {
+          "notes": "={{ 'Lead: ' + $('Build Blocked Lead Payload').item.json.name + ' (' + $('Build Blocked Lead Payload').item.json.lead_id + ')\\nEmail: ' + $('Build Blocked Lead Payload').item.json.email + '\\nLinkedIn: ' + $('Build Blocked Lead Payload').item.json.linkedin_url + '\\nPersisted Status: ' + $('Build Blocked Lead Payload').item.json.status + '\\nSummary: ' + $('Build Blocked Lead Payload').item.json.blocked_reason_summary + '\\nFailed Gates: ' + $('Build Blocked Lead Payload').item.json.blocked_reasons.map((r) => r.code + ' (' + r.message + ')').join(' | ') + '\\nBlocked At: ' + $('Build Blocked Lead Payload').item.json.blocked_at + '\\nExecution ID: ' + $('Build Blocked Lead Payload').item.json.execution_id + '\\nAction: Review in Google Sheets Leads tab, resolve failed safety gate(s), clear safety_flags if safe, then re-approve before retrying.' }}"
+        }
+      },
+      "id": "notify-blocked-lead-task",
+      "name": "Notify Blocked Lead (Google Tasks)",
+      "type": "n8n-nodes-base.googleTasks",
+      "typeVersion": 1,
+      "position": [1580, 1140],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "resource": "task",
+        "operation": "create",
+        "task": "@default",
+        "title": "={{ 'ALERT: Failed to persist blocked lead ' + ($('Build Blocked Lead Payload').item.json.lead_id || 'Unknown') }}",
+        "additionalFields": {
+          "notes": "={{ 'Sheet upsert failed: ' + ($json.error?.message || $json.message || 'Unknown error') + '\\nLead: ' + $('Build Blocked Lead Payload').item.json.name + ' (' + $('Build Blocked Lead Payload').item.json.lead_id + ')\\nEmail: ' + $('Build Blocked Lead Payload').item.json.email + '\\nLinkedIn: ' + $('Build Blocked Lead Payload').item.json.linkedin_url + '\\nTarget Status: ' + $('Build Blocked Lead Payload').item.json.status + '\\nSummary: ' + $('Build Blocked Lead Payload').item.json.blocked_reason_summary + '\\nBlocked At: ' + $('Build Blocked Lead Payload').item.json.blocked_at + '\\nExecution ID: ' + $('Build Blocked Lead Payload').item.json.execution_id + '\\nAction: Update the Google Sheet Leads row manually and investigate Sheets connectivity.' }}"
+        }
+      },
+      "id": "alert-blocked-write-error",
+      "name": "Alert Blocked Lead Write Error",
+      "type": "n8n-nodes-base.googleTasks",
+      "typeVersion": 1,
+      "position": [1580, 1340],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
     },
     {
       "parameters": {
@@ -758,41 +1031,112 @@
       "name": "Kill Switch Error Trigger",
       "type": "n8n-nodes-base.errorTrigger",
       "typeVersion": 1,
-      "position": [1820, 1280]
+      "position": [1820, 1520]
     },
     {
       "parameters": {
-        "jsCode": "// Normalize kill-switch event details for alerting (never logs secrets).\nconst d = $input.first()?.json || {};\nconst rawMsg = d.execution?.error?.message || d.error?.message || d.message || 'Unknown error';\nconst signal = /401/.test(rawMsg) ? 'HTTP_401' : (/403/.test(rawMsg) ? 'HTTP_403' : (/429/.test(rawMsg) ? 'HTTP_429' : (/captcha|checkpoint/i.test(rawMsg) ? 'CAPTCHA_DETECTED' : 'KILL_SWITCH_TRIGGERED')));\nreturn [{\n  json: {\n    lead_id: d.lead_id || '',\n    status: 'PAUSED_KILL_SWITCH',\n    signal,\n    reason: String(rawMsg).slice(0, 300),\n    safety_flags: JSON.stringify([signal]),\n    updated_at: new Date().toISOString(),\n  },\n}];"
+        "jsCode": "// Normalize ALL kill-switch error items into a single persistent System_State record (never logs secrets).\nconst items = $input.all();\nconst redact = (s) => String(s || '').replace(/\\bBearer\\s+[A-Za-z0-9\\-._~+/]+=*/gi, 'Bearer [REDACTED]').replace(/\\b(sk-[A-Za-z0-9]{10,}|ghp_[A-Za-z0-9]{10,}|AIza[0-9A-Za-z\\-_]{10,})/g, '[REDACTED]');\nconst messages = [];\nconst leadIds = new Set();\n\nfor (const item of items) {\n  const d = item.json || {};\n  const rawMsg = d.execution?.error?.message || d.error?.message || d.message || 'Unknown error';\n  // Prevent recursive alert loops if this workflow is attached as its own errorWorkflow\n  if (String(rawMsg).includes('KILL_SWITCH_TRIPPED:')) {\n    return [];\n  }\n  messages.push(redact(rawMsg).slice(0, 180));\n  if (d.lead_id) leadIds.add(String(d.lead_id));\n  if (d.execution?.lastNodeExecuted && d.lead_id) leadIds.add(String(d.lead_id));\n}\n\nconst combined = messages.join(' | ') || 'Unknown error';\nconst signal = /401/.test(combined)\n  ? 'HTTP_401'\n  : (/403/.test(combined)\n      ? 'HTTP_403'\n      : (/429/.test(combined)\n          ? 'HTTP_429'\n          : (/captcha|checkpoint|security verification/i.test(combined)\n              ? 'CAPTCHA_DETECTED'\n              : (/unusual activity|account restricted|weekly invitation limit/i.test(combined)\n                  ? 'LINKEDIN_WARNING_BANNER'\n                  : 'KILL_SWITCH_TRIGGERED'))));\n\nconst nowIso = (typeof $now !== 'undefined' && $now?.toISO) ? $now.toISO() : new Date().toISOString();\nconst execId = (typeof $execution !== 'undefined' && $execution?.id) ? $execution.id : (items[0]?.json?.execution?.id || '');\n\nreturn [{\n  json: {\n    key: 'kill_switch',\n    kill_switch_active: true,\n    status: 'PAUSED_KILL_SWITCH',\n    signal,\n    reason: combined.slice(0, 300),\n    triggered_at: nowIso,\n    triggered_by_execution_id: execId,\n    manual_reset_required: true,\n    affected_lead_ids: Array.from(leadIds).join(','),\n    error_count: items.length,\n    safety_flags: JSON.stringify([signal]),\n    updated_at: nowIso,\n  },\n}];"
       },
       "id": "kill-switch-handler",
       "name": "Kill Switch: Pause Queue",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [2060, 1280]
+      "position": [2060, 1520]
+    },
+    {
+      "parameters": {
+        "resource": "sheet",
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_OUTREACH_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "System_State",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "key": "={{ $json.key }}",
+            "kill_switch_active": "={{ $json.kill_switch_active }}",
+            "reason": "={{ $json.reason }}",
+            "signal": "={{ $json.signal }}",
+            "triggered_at": "={{ $json.triggered_at }}",
+            "triggered_by_execution_id": "={{ $json.triggered_by_execution_id }}",
+            "manual_reset_required": "={{ $json.manual_reset_required }}",
+            "updated_at": "={{ $json.updated_at }}"
+          },
+          "matchingColumns": [
+            "key"
+          ],
+          "schema": []
+        },
+        "options": {}
+      },
+      "id": "persist-kill-switch-state",
+      "name": "Persist Kill Switch State",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [2300, 1520],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
     },
     {
       "parameters": {
         "resource": "task",
         "operation": "create",
         "task": "@default",
-        "title": "={{ 'URGENT Kill Switch: ' + $json.signal }}",
+        "title": "={{ 'URGENT Kill Switch: ' + $('Kill Switch: Pause Queue').first().json.signal }}",
         "additionalFields": {
-          "notes": "={{ 'Automation paused at ' + $json.updated_at + '. Reason: ' + $json.reason + '. Inspect n8n executions and clear safety flags before resuming.' }}"
+          "notes": "={{ ($json.error ? 'WARNING: System_State persist FAILED (' + ($json.error.message || 'error') + '). ' : 'System_State persisted (kill_switch_active=true). ') + 'Errors: ' + $('Kill Switch: Pause Queue').first().json.error_count + '. Time: ' + $('Kill Switch: Pause Queue').first().json.triggered_at + '. Execution ID: ' + $('Kill Switch: Pause Queue').first().json.triggered_by_execution_id + '. Affected Lead IDs: ' + ($('Kill Switch: Pause Queue').first().json.affected_lead_ids || 'N/A') + '. Reason: ' + $('Kill Switch: Pause Queue').first().json.reason + '. Manual reset required in System_State tab (set kill_switch_active=false, manual_reset_required=false) before resuming.' }}"
         }
       },
       "id": "kill-switch-alert-task",
       "name": "Kill Switch: Alert Google Tasks",
       "type": "n8n-nodes-base.googleTasks",
       "typeVersion": 1,
-      "position": [2300, 1280],
+      "position": [2540, 1520],
       "retryOnFail": true,
       "maxTries": 3,
       "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "errorType": "errorMessage",
+        "errorMessage": "={{ 'KILL_SWITCH_TRIPPED: ' + $('Kill Switch: Pause Queue').first().json.signal + ' - ' + $('Kill Switch: Pause Queue').first().json.reason }}"
+      },
+      "id": "halt-execution-kill-switch",
+      "name": "Halt Execution: Kill Switch",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [2780, 1520]
     }
   ],
   "connections": {
     "Daily Schedule Trigger": {
       "main": [
+        [
+          { "node": "Pre-Flight: Read Kill Switch (Prep)", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Pre-Flight: Read Kill Switch (Prep)": {
+      "main": [
+        [
+          { "node": "Kill Switch Active? (Prep)", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Kill Switch Active? (Prep)": {
+      "main": [
+        [
+          { "node": "Pre-Flight Exit: Paused (Prep)", "type": "main", "index": 0 }
+        ],
         [
           { "node": "Ingestion: Sheets Read", "type": "main", "index": 0 }
         ]
@@ -955,6 +1299,23 @@
     "Manual Execute Approved Leads": {
       "main": [
         [
+          { "node": "Pre-Flight: Read Kill Switch (Exec)", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Pre-Flight: Read Kill Switch (Exec)": {
+      "main": [
+        [
+          { "node": "Kill Switch Active? (Exec)", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Kill Switch Active? (Exec)": {
+      "main": [
+        [
+          { "node": "Pre-Flight Exit: Paused (Exec)", "type": "main", "index": 0 }
+        ],
+        [
           { "node": "HITL Read Approved Rows from Sheet", "type": "main", "index": 0 }
         ]
       ]
@@ -977,6 +1338,36 @@
       "main": [
         [
           { "node": "Apply Randomized Jitter (15-90s)", "type": "main", "index": 0 }
+        ],
+        [
+          { "node": "Build Blocked Lead Payload", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Build Blocked Lead Payload": {
+      "main": [
+        [
+          { "node": "Should Record Blocked Lead?", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Should Record Blocked Lead?": {
+      "main": [
+        [
+          { "node": "Persist Blocked Lead", "type": "main", "index": 0 }
+        ],
+        [
+          { "node": "Ignore Non-Approved Sheet Row", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Persist Blocked Lead": {
+      "main": [
+        [
+          { "node": "Notify Blocked Lead (Google Tasks)", "type": "main", "index": 0 }
+        ],
+        [
+          { "node": "Alert Blocked Lead Write Error", "type": "main", "index": 0 }
         ]
       ]
     },
@@ -1037,7 +1428,24 @@
     "Kill Switch: Pause Queue": {
       "main": [
         [
+          { "node": "Persist Kill Switch State", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Persist Kill Switch State": {
+      "main": [
+        [
           { "node": "Kill Switch: Alert Google Tasks", "type": "main", "index": 0 }
+        ],
+        [
+          { "node": "Kill Switch: Alert Google Tasks", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Kill Switch: Alert Google Tasks": {
+      "main": [
+        [
+          { "node": "Halt Execution: Kill Switch", "type": "main", "index": 0 }
         ]
       ]
     }

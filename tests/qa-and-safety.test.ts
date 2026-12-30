@@ -702,5 +702,153 @@ describe('n8n Workflow JSON Integrity (workflow/n8n-workflow.json)', () => {
 		expect(wf.connections['QA Retry (<3) or Escalate?']?.main?.[1]?.[0]?.node).toBe(
 			'Persist Non-Staged Lead (No Draft)',
 		);
+
+		// Issue 1: All Safety Gates Passed? main[0] preserved; main[1] records & notifies blocked leads
+		const gateOut = wf.connections['All Safety Gates Passed?']?.main ?? [];
+		expect(gateOut[0]?.[0]?.node).toBe('Apply Randomized Jitter (15-90s)');
+		expect(gateOut[1]?.[0]?.node).toBe('Build Blocked Lead Payload');
+		expect(wf.connections['Build Blocked Lead Payload']?.main?.[0]?.[0]?.node).toBe(
+			'Should Record Blocked Lead?',
+		);
+		expect(wf.connections['Should Record Blocked Lead?']?.main?.[0]?.[0]?.node).toBe(
+			'Persist Blocked Lead',
+		);
+		expect(wf.connections['Should Record Blocked Lead?']?.main?.[1]?.[0]?.node).toBe(
+			'Ignore Non-Approved Sheet Row',
+		);
+		expect(wf.connections['Persist Blocked Lead']?.main?.[0]?.[0]?.node).toBe(
+			'Notify Blocked Lead (Google Tasks)',
+		);
+		expect(wf.connections['Persist Blocked Lead']?.main?.[1]?.[0]?.node).toBe(
+			'Alert Blocked Lead Write Error',
+		);
+
+		// Issue 2: Entry-point Pre-Flight Kill Switch gate on both triggers
+		expect(wf.connections['Daily Schedule Trigger']?.main?.[0]?.[0]?.node).toBe(
+			'Pre-Flight: Read Kill Switch (Prep)',
+		);
+		expect(wf.connections['Kill Switch Active? (Prep)']?.main?.[0]?.[0]?.node).toBe(
+			'Pre-Flight Exit: Paused (Prep)',
+		);
+		expect(wf.connections['Kill Switch Active? (Prep)']?.main?.[1]?.[0]?.node).toBe(
+			'Ingestion: Sheets Read',
+		);
+		expect(wf.connections['Manual Execute Approved Leads']?.main?.[0]?.[0]?.node).toBe(
+			'Pre-Flight: Read Kill Switch (Exec)',
+		);
+		expect(wf.connections['Kill Switch Active? (Exec)']?.main?.[0]?.[0]?.node).toBe(
+			'Pre-Flight Exit: Paused (Exec)',
+		);
+		expect(wf.connections['Kill Switch Active? (Exec)']?.main?.[1]?.[0]?.node).toBe(
+			'HITL Read Approved Rows from Sheet',
+		);
+
+		// Issue 2: Persistent Kill Switch write -> Alert -> Stop and Error halt
+		expect(wf.connections['Kill Switch: Pause Queue']?.main?.[0]?.[0]?.node).toBe(
+			'Persist Kill Switch State',
+		);
+		expect(wf.connections['Persist Kill Switch State']?.main?.[0]?.[0]?.node).toBe(
+			'Kill Switch: Alert Google Tasks',
+		);
+		expect(wf.connections['Persist Kill Switch State']?.main?.[1]?.[0]?.node).toBe(
+			'Kill Switch: Alert Google Tasks',
+		);
+		expect(wf.connections['Kill Switch: Alert Google Tasks']?.main?.[0]?.[0]?.node).toBe(
+			'Halt Execution: Kill Switch',
+		);
+		expect(nodeMap.get('Halt Execution: Kill Switch')?.type).toBe('n8n-nodes-base.stopAndError');
+	});
+
+	it('has unique node IDs/names, valid cross-node references, and working blocked/kill-switch JS logic', () => {
+		const ids = wf.nodes.map((n) => n.id);
+		const names = wf.nodes.map((n) => n.name);
+		expect(new Set(ids).size).toBe(ids.length);
+		expect(new Set(names).size).toBe(names.length);
+
+		// Every $('Node Name') reference in JSON must point to a real node name
+		const refRegex = /\$\('([^']+)'\)/g;
+		for (const match of wfRaw.matchAll(refRegex)) {
+			expect(nodeMap.has(match[1])).toBe(true);
+		}
+
+		// Execute Build Blocked Lead Payload JS logic
+		const buildBlockedCode = String(nodeMap.get('Build Blocked Lead Payload')?.parameters.jsCode ?? '');
+		const runBlocked = new Function('$input', '$now', '$workflow', '$execution', buildBlockedCode);
+
+		const approvedBlocked = runBlocked(
+			{
+				item: {
+					json: {
+						lead_id: 'lead-b1',
+						name: 'Grace Hopper',
+						email: 'grace@example.com',
+						linkedin_url: 'https://www.linkedin.com/in/grace-hopper',
+						status: 'APPROVED',
+						approved_by: '',
+						approved_at: 'bad-date',
+						safety_flags: '[]',
+						blocking_gates: ['MISSING_APPROVED_BY', 'INVALID_APPROVED_AT', 'DAILY_LINKEDIN_CAP_REACHED'],
+						daily_li_used: 20,
+						daily_li_cap: 20,
+					},
+				},
+			},
+			{ toISO: () => '2026-12-30T05:00:00.000Z' },
+			{ id: '4zALfHbNP4TjGaQ5' },
+			{ id: 'exec-99' },
+		) as { json: Record<string, unknown> };
+
+		expect(approvedBlocked.json.status).toBe('MANUAL_REVIEW');
+		expect(approvedBlocked.json.should_record_blocked).toBe(true);
+		expect(approvedBlocked.json.blocked_reasons).toHaveLength(3);
+		expect(String(approvedBlocked.json.blocked_reason_summary)).toContain('20/20 UTC');
+		expect(approvedBlocked.json.workflow_id).toBe('4zALfHbNP4TjGaQ5');
+		expect(approvedBlocked.json.execution_id).toBe('exec-99');
+
+		const historicalSent = runBlocked(
+			{
+				item: {
+					json: {
+						lead_id: 'lead-sent',
+						status: 'SENT',
+						blocking_gates: ['NOT_APPROVED', 'DEDUP_LOCKED_30D'],
+					},
+				},
+			},
+			{ toISO: () => '2026-12-30T05:00:00.000Z' },
+			{ id: '4zALfHbNP4TjGaQ5' },
+			{ id: 'exec-99' },
+		) as { json: Record<string, unknown> };
+		expect(historicalSent.json.should_record_blocked).toBe(false);
+
+		// Execute Kill Switch: Pause Queue JS logic (multi-item + redaction + recursion guard)
+		const ksCode = String(nodeMap.get('Kill Switch: Pause Queue')?.parameters.jsCode ?? '');
+		const runKs = new Function('$input', '$now', '$execution', ksCode);
+		const ksOut = runKs(
+			{
+				all: () => [
+					{ json: { lead_id: 'l-1', error: { message: 'HTTP 429 Bearer secretToken123' } } },
+					{ json: { lead_id: 'l-2', error: { message: 'Rate limited' } } },
+				],
+			},
+			{ toISO: () => '2026-12-30T05:00:00.000Z' },
+			{ id: 'exec-100' },
+		) as Array<{ json: Record<string, unknown> }>;
+
+		expect(ksOut).toHaveLength(1);
+		expect(ksOut[0].json.key).toBe('kill_switch');
+		expect(ksOut[0].json.kill_switch_active).toBe(true);
+		expect(ksOut[0].json.signal).toBe('HTTP_429');
+		expect(ksOut[0].json.manual_reset_required).toBe(true);
+		expect(ksOut[0].json.affected_lead_ids).toBe('l-1,l-2');
+		expect(String(ksOut[0].json.reason)).not.toContain('secretToken123');
+		expect(String(ksOut[0].json.reason)).toContain('[REDACTED]');
+
+		const ksLoop = runKs(
+			{ all: () => [{ json: { error: { message: 'KILL_SWITCH_TRIPPED: HTTP_429' } } }] },
+			{ toISO: () => '2026-12-30T05:00:00.000Z' },
+			{ id: 'exec-101' },
+		) as Array<{ json: Record<string, unknown> }>;
+		expect(ksLoop).toEqual([]);
 	});
 });
